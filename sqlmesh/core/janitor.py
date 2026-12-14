@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
+from threading import Lock
 import typing as t
 
 from sqlglot import exp
@@ -16,6 +18,10 @@ from sqlmesh.core.state_sync.common import (
     RowBoundary,
     ExpiredBatchRange,
 )
+from sqlmesh.utils.concurrency import concurrent_apply_to_values
+from sqlmesh.utils.errors import ConfigError
+
+A = t.TypeVar("A")
 
 
 def cleanup_expired_views(
@@ -23,7 +29,11 @@ def cleanup_expired_views(
     engine_adapters: t.Dict[str, EngineAdapter],
     environments: t.List[Environment],
     console: t.Optional[Console] = None,
+    ddl_concurrent_tasks: int = 1,
 ) -> t.List[str]:
+    if ddl_concurrent_tasks <= 0:
+        raise ConfigError(f"Invalid number of concurrent tasks {ddl_concurrent_tasks}")
+
     failures: t.List[str] = []
 
     expired_schema_or_catalog_environments = [
@@ -67,54 +77,121 @@ def cleanup_expired_views(
             schema = schema_(expired_schema, expired_catalog)
             schemas_to_drop.add((engine_adapter, schema))
 
-    # Drop the views for the expired environments
-    for engine_adapter, expired_view in {
-        (
-            (engine_adapter := get_adapter(environment.gateway_managed, snapshot.model_gateway)),
-            snapshot.qualified_view_name.for_environment(
-                environment.naming_info, dialect=engine_adapter.dialect
-            ),
-        )
-        for environment in expired_table_environments
-        for snapshot in environment.snapshots
-        if snapshot.is_model and not snapshot.is_symbolic
-    }:
+    views_to_drop = list(
+        {
+            (
+                (
+                    engine_adapter := get_adapter(
+                        environment.gateway_managed, snapshot.model_gateway
+                    )
+                ),
+                snapshot.qualified_view_name.for_environment(
+                    environment.naming_info, dialect=engine_adapter.dialect
+                ),
+            )
+            for environment in expired_table_environments
+            for snapshot in environment.snapshots
+            if snapshot.is_model and not snapshot.is_symbolic
+        }
+    )
+
+    console_lock = Lock()
+    adapter_locks: t.Dict[int, Lock] = {}
+    if ddl_concurrent_tasks > 1:
+        for adapter in (default_adapter, *engine_adapters.values()):
+            if not adapter._multithreaded:
+                adapter_locks.setdefault(id(adapter), Lock())
+
+    def _adapter_lock(adapter: EngineAdapter) -> AbstractContextManager[t.Any]:
+        return adapter_locks.get(id(adapter)) or nullcontext()
+
+    def _update_progress(object_name: str) -> None:
+        if console:
+            with console_lock:
+                console.update_cleanup_progress(object_name)
+
+    def _drop_view(item: t.Tuple[EngineAdapter, str]) -> t.Optional[str]:
+        engine_adapter, expired_view = item
         try:
-            engine_adapter.drop_view(expired_view, ignore_if_not_exists=True)
-            if console:
-                console.update_cleanup_progress(expired_view)
+            with _adapter_lock(engine_adapter):
+                engine_adapter.drop_view(expired_view, ignore_if_not_exists=True)
+            _update_progress(expired_view)
+            return None
         except Exception as e:
             message = f"Failed to drop the expired environment view '{expired_view}': {e}"
             logger.warning(message)
-            failures.append(message)
+            return message
 
-    # Drop the schemas for the expired environments
-    for engine_adapter, schema in schemas_to_drop:
+    def _drop_schema(item: t.Tuple[EngineAdapter, exp.Table]) -> t.Optional[str]:
+        engine_adapter, schema = item
         try:
-            engine_adapter.drop_schema(
-                schema,
-                ignore_if_not_exists=True,
-                cascade=True,
-            )
-            if console:
-                console.update_cleanup_progress(schema.sql(dialect=engine_adapter.dialect))
+            with _adapter_lock(engine_adapter):
+                engine_adapter.drop_schema(
+                    schema,
+                    ignore_if_not_exists=True,
+                    cascade=True,
+                )
+            _update_progress(schema.sql(dialect=engine_adapter.dialect))
+            return None
         except Exception as e:
             message = f"Failed to drop the expired environment schema '{schema}': {e}"
             logger.warning(message)
-            failures.append(message)
+            return message
 
-    # Drop any catalogs that were associated with a snapshot where the engine adapter supports dropping catalogs
-    # catalogs_to_drop is only populated when environment_suffix_target is set to 'catalog'
-    for engine_adapter, catalog in catalogs_to_drop:
+    def _drop_catalog(item: t.Tuple[EngineAdapter, str]) -> t.Optional[str]:
+        engine_adapter, catalog = item
         if engine_adapter.SUPPORTS_CREATE_DROP_CATALOG:
             try:
-                engine_adapter.drop_catalog(catalog)
-                if console:
-                    console.update_cleanup_progress(catalog)
+                with _adapter_lock(engine_adapter):
+                    engine_adapter.drop_catalog(catalog)
+                _update_progress(catalog)
+                return None
             except Exception as e:
                 message = f"Failed to drop the expired environment catalog '{catalog}': {e}"
                 logger.warning(message)
-                failures.append(message)
+                return message
+        return None
+
+    used_pool = False
+
+    def _run_drops(
+        items: t.Sequence[A],
+        drop_fn: t.Callable[[A], t.Optional[str]],
+    ) -> None:
+        nonlocal used_pool
+        if not items:
+            return
+        tasks_num = min(len(items), ddl_concurrent_tasks)
+        if tasks_num == 1:
+            for item in items:
+                if failure := drop_fn(item):
+                    failures.append(failure)
+            return
+
+        used_pool = True
+        results = concurrent_apply_to_values(list(items), drop_fn, tasks_num)
+        failures.extend(failure for failure in results if failure is not None)
+
+    try:
+        # Drop the views for the expired environments
+        _run_drops(views_to_drop, _drop_view)
+
+        # Drop the schemas for the expired environments
+        _run_drops(list(schemas_to_drop), _drop_schema)
+
+        # Drop any catalogs that were associated with a snapshot where the engine adapter supports dropping catalogs
+        # catalogs_to_drop is only populated when environment_suffix_target is set to 'catalog'
+        _run_drops(list(catalogs_to_drop), _drop_catalog)
+    finally:
+        if used_pool:
+            unique_adapters = {
+                id(adapter): adapter for adapter in (default_adapter, *engine_adapters.values())
+            }
+            for adapter in unique_adapters.values():
+                try:
+                    adapter.recycle()
+                except Exception:
+                    logger.exception("Failed to recycle engine adapter")
 
     return failures
 

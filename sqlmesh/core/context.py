@@ -3320,6 +3320,7 @@ class GenericContext(BaseContext, t.Generic[C]):
             )
 
         for expired_env_summary in expired_environments_summaries:
+            env_failures: t.List[str] = []
             expired_env = self.state_reader.get_environment(expired_env_summary.name)
 
             if expired_env:
@@ -3328,21 +3329,35 @@ class GenericContext(BaseContext, t.Generic[C]):
                 )
                 if failure:
                     logger.warning(failure)
-                    failures.append(failure)
-                    continue
-                failures.extend(
-                    cleanup_expired_views(
-                        default_adapter=cleanup_default_adapter,
-                        engine_adapters=cleanup_engine_adapters,
-                        environments=[expired_env],
-                        console=self.console,
+                    env_failures.append(failure)
+                else:
+                    env_failures.extend(
+                        cleanup_expired_views(
+                            default_adapter=cleanup_default_adapter,
+                            engine_adapters=cleanup_engine_adapters,
+                            environments=[expired_env],
+                            console=self.console,
+                            ddl_concurrent_tasks=self.concurrent_tasks,
+                        )
                     )
-                )
 
-        # we want to retry on the next janitor pass if drops failed, unless
-        # force_delete is set in which case we purge state records regardless
-        if not failures or force_delete:
-            self.state_sync.delete_expired_environments(current_ts=current_ts, name=name)
+            # we want to retry on the next janitor pass if drops failed, unless
+            # force_delete is set in which case we purge state records regardless
+            if not env_failures or force_delete:
+                try:
+                    self.state_sync.delete_expired_environments(
+                        current_ts=current_ts, name=expired_env_summary.name
+                    )
+                except Exception as e:
+                    message = (
+                        f"Failed to delete expired environment state record "
+                        f"'{expired_env_summary.name}': {e}"
+                    )
+                    logger.warning(message)
+                    env_failures.append(message)
+
+            failures.extend(env_failures)
+
         return failures
 
     def _cleanup_adapters_for_environment(

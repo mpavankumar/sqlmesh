@@ -2107,10 +2107,20 @@ def test_invalidate_environment_sync_calls_cleanup_with_name(
 ) -> None:
     """invalidate_environment(..., sync=True) must pass name= to _cleanup_environments so only the
     target environment is deleted, not all expired environments."""
+    env_dev = Environment(
+        name="dev",
+        suffix_target=EnvironmentSuffixTarget.TABLE,
+        snapshots=[x.table_info for x in sushi_context.snapshots.values()],
+        start_at="2022-01-01",
+        end_at="2022-01-01",
+        plan_id="test_plan_id",
+        previous_plan_id="test_plan_id",
+    )
     state_sync_mock = mocker.patch.object(
         type(sushi_context), "state_sync", new_callable=mocker.PropertyMock
     ).return_value
-    state_sync_mock.get_expired_environments.return_value = []
+    state_sync_mock.get_expired_environments.return_value = [env_dev.summary]
+    state_sync_mock.get_environment.return_value = env_dev
 
     sushi_context.invalidate_environment("dev", sync=True)
 
@@ -2118,6 +2128,148 @@ def test_invalidate_environment_sync_calls_cleanup_with_name(
     state_sync_mock.delete_expired_environments.assert_called_once()
     _, kwargs = state_sync_mock.delete_expired_environments.call_args
     assert kwargs.get("name") == "dev"
+
+
+@pytest.mark.fast
+def test_cleanup_environments_deletes_state_per_environment(
+    mocker: MockerFixture, make_mocked_engine_adapter: t.Callable, make_snapshot: t.Callable
+) -> None:
+    """Each expired environment whose objects drop cleanly is deleted from state immediately,
+    even when another expired environment fails cleanup."""
+    duck_adapter = make_mocked_engine_adapter(DuckDBEngineAdapter, default_catalog="main")
+
+    context = Context(config=Config(), load=False)
+    context._engine_adapter = duck_adapter
+    context.engine_adapters = {"duckdb_gw": duck_adapter}
+
+    def drop_view_side_effect(view_name: t.Any, **kwargs: t.Any) -> None:
+        if "failing_env" in str(view_name):
+            raise RuntimeError("drop failed")
+
+    mocker.patch.object(duck_adapter, "drop_view", side_effect=drop_view_side_effect)
+
+    snapshot_a = make_snapshot(SqlModel(name="main.s.model_a", query=parse_one("SELECT 1")))
+    snapshot_a.categorize_as(SnapshotChangeCategory.BREAKING)
+    snapshot_b = make_snapshot(SqlModel(name="main.s.model_b", query=parse_one("SELECT 1")))
+    snapshot_b.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    env_ok_1 = Environment(
+        name="ok_env_1",
+        suffix_target=EnvironmentSuffixTarget.TABLE,
+        snapshots=[snapshot_a.table_info],
+        start_at="2024-01-01",
+        end_at="2024-01-01",
+        plan_id="p1",
+        previous_plan_id="p1",
+    )
+    env_failing = Environment(
+        name="failing_env",
+        suffix_target=EnvironmentSuffixTarget.TABLE,
+        snapshots=[snapshot_b.table_info],
+        start_at="2024-01-01",
+        end_at="2024-01-01",
+        plan_id="p2",
+        previous_plan_id="p2",
+    )
+    env_ok_2 = Environment(
+        name="ok_env_2",
+        suffix_target=EnvironmentSuffixTarget.TABLE,
+        snapshots=[snapshot_a.table_info],
+        start_at="2024-01-01",
+        end_at="2024-01-01",
+        plan_id="p3",
+        previous_plan_id="p3",
+    )
+
+    all_envs = {e.name: e for e in (env_ok_1, env_failing, env_ok_2)}
+    state_sync = mocker.MagicMock()
+    state_sync.get_expired_environments.return_value = [e.summary for e in all_envs.values()]
+    state_sync.get_environment.side_effect = lambda env_name: all_envs.get(env_name)
+    context._state_sync = state_sync
+
+    failures = context._cleanup_environments(current_ts=12345, force_delete=False)
+
+    assert len(failures) == 1
+    assert "failing_env" in failures[0]
+    assert state_sync.delete_expired_environments.call_args_list == [
+        call(current_ts=12345, name="ok_env_1"),
+        call(current_ts=12345, name="ok_env_2"),
+    ]
+
+    state_sync.delete_expired_environments.reset_mock()
+    failures_force = context._cleanup_environments(current_ts=12345, force_delete=True)
+
+    assert len(failures_force) == 1
+    assert state_sync.delete_expired_environments.call_args_list == [
+        call(current_ts=12345, name="ok_env_1"),
+        call(current_ts=12345, name="failing_env"),
+        call(current_ts=12345, name="ok_env_2"),
+    ]
+
+
+@pytest.mark.fast
+def test_cleanup_environments_continues_on_state_delete_error(
+    mocker: MockerFixture, make_mocked_engine_adapter: t.Callable, make_snapshot: t.Callable
+) -> None:
+    """A state deletion failure for one environment is collected and does not block subsequent
+    expired environments from being cleaned up and deleted."""
+    duck_adapter = make_mocked_engine_adapter(DuckDBEngineAdapter, default_catalog="main")
+
+    context = Context(config=Config(), load=False, concurrent_tasks=3)
+    context._engine_adapter = duck_adapter
+    context.engine_adapters = {"duckdb_gw": duck_adapter}
+
+    snapshot = make_snapshot(SqlModel(name="main.s.model_a", query=parse_one("SELECT 1")))
+    snapshot.categorize_as(SnapshotChangeCategory.BREAKING)
+
+    env_1 = Environment(
+        name="env_1",
+        suffix_target=EnvironmentSuffixTarget.TABLE,
+        snapshots=[snapshot.table_info],
+        start_at="2024-01-01",
+        end_at="2024-01-01",
+        plan_id="p1",
+        previous_plan_id="p1",
+    )
+    env_2 = Environment(
+        name="env_2",
+        suffix_target=EnvironmentSuffixTarget.TABLE,
+        snapshots=[snapshot.table_info],
+        start_at="2024-01-01",
+        end_at="2024-01-01",
+        plan_id="p2",
+        previous_plan_id="p2",
+    )
+
+    all_envs = {"env_1": env_1, "env_2": env_2}
+    state_sync = mocker.MagicMock()
+    state_sync.get_expired_environments.return_value = [env_1.summary, env_2.summary]
+    state_sync.get_environment.side_effect = lambda env_name: all_envs.get(env_name)
+
+    def delete_side_effect(current_ts: int, name: str) -> t.List:
+        if name == "env_1":
+            raise RuntimeError("db error")
+        return []
+
+    state_sync.delete_expired_environments.side_effect = delete_side_effect
+    context._state_sync = state_sync
+
+    import sqlmesh.core.context as context_module
+
+    cleanup_spy = mocker.spy(context_module, "cleanup_expired_views")
+
+    failures = context._cleanup_environments(current_ts=99999)
+
+    assert len(failures) == 1
+    assert "env_1" in failures[0]
+    assert "db error" in failures[0]
+    assert state_sync.delete_expired_environments.call_args_list == [
+        call(current_ts=99999, name="env_1"),
+        call(current_ts=99999, name="env_2"),
+    ]
+    assert all(
+        call_args.kwargs["ddl_concurrent_tasks"] == 3 for call_args in cleanup_spy.call_args_list
+    )
 
 
 @pytest.mark.slow
